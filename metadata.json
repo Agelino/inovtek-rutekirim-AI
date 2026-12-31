@@ -1,0 +1,6 @@
+{
+  "name": "RuteKirim",
+  "description": "AI agent dan dashboard operasional gudang untuk menyinkronkan pesanan, stok aktual, dan jadwal pengiriman dengan persetujuan admin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
