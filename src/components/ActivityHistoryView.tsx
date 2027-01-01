@@ -16,12 +16,16 @@ export const ActivityHistoryView: React.FC<ActivityHistoryViewProps> = ({
   logs,
 }) => {
   const [actorFilter, setActorFilter] = useState<
-    "Semua" | "Admin Gudang" | "AI Agent"
+    "Semua" | "Masalah" | "Admin Gudang" | "AI Agent"
   >("Semua");
 
   const filteredLogs = useMemo(() => {
     return logs.filter((l) =>
-      actorFilter === "Semua" ? true : l.actor === actorFilter
+      actorFilter === "Semua"
+        ? true
+        : actorFilter === "Masalah"
+        ? l.type === "warning"
+        : l.actor === actorFilter
     );
   }, [logs, actorFilter]);
 
@@ -54,7 +58,7 @@ export const ActivityHistoryView: React.FC<ActivityHistoryViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#121816] p-1 self-start sm:self-auto">
-          {(["Semua", "Admin Gudang", "AI Agent"] as const).map((actor) => (
+          {(["Semua", "Masalah", "Admin Gudang", "AI Agent"] as const).map((actor) => (
             <button
               key={actor}
               type="button"

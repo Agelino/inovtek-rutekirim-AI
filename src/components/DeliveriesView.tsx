@@ -187,7 +187,10 @@ export const DeliveriesView: React.FC<DeliveriesViewProps> = ({
                   aria-label="Pilih kurir"
                   className="h-9 rounded-xl border border-white/[0.09] bg-[#0D1311] px-3 text-xs text-zinc-200 focus:border-emerald-500/40 focus:outline-none disabled:opacity-60"
                 >
-                  {COURIER_FLEET.map((c) => (
+                  {(COURIER_FLEET.includes(dlv.courier)
+                    ? COURIER_FLEET
+                    : [dlv.courier, ...COURIER_FLEET]
+                  ).map((c) => (
                     <option key={c} value={c}>
                       {c}
                     </option>

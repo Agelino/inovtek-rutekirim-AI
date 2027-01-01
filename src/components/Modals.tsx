@@ -18,8 +18,13 @@ import {
   PriorityLevel,
   SopRule,
 } from "../types";
-import { COURIER_FLEET } from "../data/initialData";
+import { COURIER_FLEET, DELIVERY_SLOTS } from "../data/initialData";
+import { NOT_MENTIONED } from "../lib/orders";
 import { StatusIndicator } from "./StatusIndicator";
+
+// A <select> shows its first option when the value is not listed, which would hide the real proposal.
+const withCurrent = (options: string[], current: string) =>
+  !current || options.includes(current) ? options : [current, ...options];
 
 interface OrderApprovalModalProps {
   order: Order | null;
@@ -27,7 +32,12 @@ interface OrderApprovalModalProps {
   onClose: () => void;
   onApprove: (
     orderId: string,
-    updates: { quantity: number; proposedSlot: string; proposedCourier: string }
+    updates: {
+      quantity: number;
+      destination: string;
+      proposedSlot: string;
+      proposedCourier: string;
+    }
   ) => void;
   onRequestClarification: (orderId: string, note: string) => void;
   onReject: (orderId: string) => void;
@@ -42,6 +52,7 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
   onReject,
 }) => {
   const [editQty, setEditQty] = useState(1);
+  const [editDestination, setEditDestination] = useState("");
   const [editSlot, setEditSlot] = useState("");
   const [editCourier, setEditCourier] = useState("");
   const [clarificationText, setClarificationText] = useState("");
@@ -49,9 +60,10 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
   useEffect(() => {
     if (order) {
       setEditQty(order.quantity);
+      setEditDestination(order.destination === NOT_MENTIONED ? "" : order.destination);
       setEditSlot(
         order.proposedSlot.includes("Menunggu")
-          ? "Kloter 1 · 14:30 WIB"
+          ? DELIVERY_SLOTS[0]
           : order.proposedSlot
       );
       setEditCourier(order.proposedCourier || COURIER_FLEET[0]);
@@ -116,7 +128,7 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
               <MessageSquareText className="h-3.5 w-3.5 text-emerald-400" />
               <span>Pesan Asli Pelanggan ({order.source})</span>
             </div>
-            <p className="text-xs leading-relaxed text-zinc-200 italic">
+            <p className="whitespace-pre-line text-xs leading-relaxed text-zinc-200 italic">
               "{order.rawChat}"
             </p>
           </div>
@@ -187,6 +199,25 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
                 Penyesuaian & Persetujuan Admin Gudang
               </p>
 
+              <div>
+                <label htmlFor="edit-destination" className="mb-1 block text-[11px] text-[#8A9891]">
+                  Alamat Tujuan
+                </label>
+                <input
+                  id="edit-destination"
+                  type="text"
+                  value={editDestination}
+                  onChange={(e) => setEditDestination(e.target.value)}
+                  placeholder="Belum disebutkan pelanggan"
+                  className="h-9 w-full rounded-lg border border-white/[0.1] bg-[#121816] px-3 text-xs text-white focus:border-emerald-500/50 focus:outline-none"
+                />
+                {!editDestination.trim() && (
+                  <p className="mt-1 text-[11px] text-amber-300">
+                    Isi alamat atau kirim klarifikasi sebelum menyetujui.
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-[11px] text-[#8A9891]">
@@ -212,15 +243,11 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
                     onChange={(e) => setEditSlot(e.target.value)}
                     className="h-9 w-full rounded-lg border border-white/[0.1] bg-[#121816] px-2.5 text-xs text-white focus:border-emerald-500/50 focus:outline-none"
                   >
-                    <option value="Kloter 1 · 14:30 WIB">
-                      Kloter 1 · 14:30 WIB
-                    </option>
-                    <option value="Kloter 2 · 15:30 WIB">
-                      Kloter 2 · 15:30 WIB
-                    </option>
-                    <option value="Kloter Sore · 17:00 WIB">
-                      Kloter Sore · 17:00 WIB
-                    </option>
+                    {withCurrent(DELIVERY_SLOTS, editSlot).map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -233,7 +260,7 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
                     onChange={(e) => setEditCourier(e.target.value)}
                     className="h-9 w-full rounded-lg border border-white/[0.1] bg-[#121816] px-2.5 text-xs text-white focus:border-emerald-500/50 focus:outline-none"
                   >
-                    {COURIER_FLEET.map((c) => (
+                    {withCurrent(COURIER_FLEET, editCourier).map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>
@@ -242,10 +269,12 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
                 </div>
               </div>
 
-              {!stockEnoughForEdit && (
+              {(!stockEnoughForEdit || order.status === "Stok perlu dicek") && (
                 <div className="pt-1">
                   <label className="mb-1 block text-[11px] text-amber-300">
-                    Catatan Klarifikasi ke Pelanggan (jika stok belum cukup)
+                    {order.waUser
+                      ? "Klarifikasi ke Pelanggan (dikirim lewat WhatsApp)"
+                      : "Catatan Klarifikasi (hubungi pelanggan manual)"}
                   </label>
                   <div className="flex gap-2">
                     <input
@@ -262,7 +291,7 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
                       }}
                       className="rounded-lg border border-amber-500/35 bg-amber-500/15 px-3 text-xs font-medium text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
                     >
-                      Kirim Klarifikasi
+                      {order.waUser ? "Kirim Klarifikasi" : "Catat Klarifikasi"}
                     </button>
                   </div>
                 </div>
@@ -292,10 +321,11 @@ export const OrderApprovalModal: React.FC<OrderApprovalModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!stockEnoughForEdit}
+                  disabled={!stockEnoughForEdit || !editDestination.trim()}
                   onClick={() => {
                     onApprove(order.id, {
                       quantity: editQty,
+                      destination: editDestination.trim(),
                       proposedSlot: editSlot,
                       proposedCourier: editCourier,
                     });

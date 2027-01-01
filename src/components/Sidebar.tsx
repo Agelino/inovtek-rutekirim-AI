@@ -15,6 +15,7 @@ interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   pendingCount: number;
+  problemCount: number;
   lowStockCount: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -37,6 +38,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
   pendingCount,
+  problemCount,
   lowStockCount,
   mobileOpen,
   onCloseMobile,
@@ -141,6 +143,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   ? pendingCount
                   : item.id === "inventori" && lowStockCount > 0
                   ? lowStockCount
+                  : item.id === "riwayat" && problemCount > 0
+                  ? problemCount
                   : null;
 
               return (
@@ -170,7 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       className={`ml-2 font-mono text-[11px] tabular-nums ${
                         isActive
                           ? "text-emerald-300"
-                          : item.id === "inventori"
+                          : item.id === "inventori" || item.id === "riwayat"
                           ? "text-rose-400"
                           : "text-amber-400"
                       }`}
