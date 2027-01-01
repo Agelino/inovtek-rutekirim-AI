@@ -50,9 +50,12 @@ export interface Order {
   rawChat: string;
   aiConfidenceNote: string;
   sopReference: string;
-  source: "AI Chat" | "Manual";
+  source: "AI Chat" | "Manual" | "WhatsApp";
   createdAt: string;
   clarificationNote?: string;
+  clarificationSent?: boolean;
+  waUser?: string;
+  waThread?: string; // ID of the first message; orders from one conversation share it
 }
 
 export interface DeliveryItem {
@@ -119,3 +122,15 @@ export interface ExtractionResult {
   matchedSop: SopRule | null;
   validationSummary: string;
 }
+
+export interface AppData {
+  orders: Order[];
+  inventory: InventoryItem[];
+  deliveries: DeliveryItem[];
+  logs: ActivityLogEntry[];
+  sops: SopRule[];
+}
+
+export type RecordChange = {
+  [K in keyof AppData]: { collection: K; record: AppData[K][number] };
+}[keyof AppData];

@@ -489,6 +489,12 @@ export const SAMPLE_CHAT_PRESETS = [
   },
 ];
 
+export const DELIVERY_SLOTS = [
+  "Kloter 1 · 14:30 WIB",
+  "Kloter 2 · 15:30 WIB",
+  "Kloter Sore · 17:00 WIB",
+];
+
 export const COURIER_FLEET = [
   "Armada Box 01 - Budi",
   "Armada Box 02 - Hendra",

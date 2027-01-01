@@ -2,7 +2,10 @@ import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
-import { GoogleGenAI, Type } from "@google/genai";
+import { addLog, addProblem, COLLECTIONS, getVersion, list, saveRecords } from "./server/db";
+import { extractOrder } from "./server/extract";
+import { sendWhatsApp, startWhatsApp } from "./server/whatsapp";
+import { InventoryItem, RecordChange, SopRule } from "./src/types";
 
 dotenv.config();
 
@@ -10,43 +13,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-
-interface InventoryInput {
-  id: string;
-  sku: string;
-  name: string;
-  unit: string;
-  stock: number;
-  reserved: number;
-  minStock: number;
-}
-
-interface SopInput {
-  id: string;
-  code: string;
-  title: string;
-  rule: string;
-}
-
-interface ExtractedRawOrder {
-  customerName: string;
-  customerType: "Penyedia Dapur" | "Distributor Pangan" | "Ritel";
-  destination: string;
-  deadline: string;
-  priority: "Tinggi" | "Sedang" | "Normal";
-  proposedSlot: string;
-  proposedCourier: string;
-  missingFields: string[];
-  clarificationQuestion: string;
-  items: Array<{
-    requestedName: string;
-    matchedSku: string;
-    quantity: number;
-    unit: string;
-  }>;
-}
+// The dashboard has no login and holds customer data, so it stays on this computer by default.
+const HOST = process.env.HOST || "127.0.0.1";
 
 async function createServer() {
+  // Only records the crash; Node still stops the server as usual.
+  process.on("uncaughtExceptionMonitor", (err) => addProblem("Server Berhenti Mendadak", String(err), "Server"));
+
   const app = express();
   app.use(express.json({ limit: "1mb" }));
 
@@ -54,11 +27,55 @@ async function createServer() {
     res.json({ ok: true, service: "rutekirim-api" });
   });
 
+  app.get("/api/state", (_req, res) => {
+    res.json({
+      version: getVersion(),
+      data: Object.fromEntries(COLLECTIONS.map((name) => [name, list(name)])),
+    });
+  });
+
+  app.post("/api/records", (req, res) => {
+    const changes = req.body as RecordChange[];
+    const valid =
+      Array.isArray(changes) &&
+      changes.every(
+        (c) => COLLECTIONS.includes(c?.collection) && typeof c.record?.id === "string"
+      );
+    if (!valid) return res.status(400).json({ error: "Format data tidak valid." });
+    saveRecords(changes);
+    return res.json({ ok: true });
+  });
+
+  app.post("/api/orders/:id/reply", async (req, res) => {
+    const order = list("orders").find((o) => o.id === req.params.id);
+    const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!order?.waUser) {
+      return res.status(404).json({ error: "Pesanan WhatsApp tidak ditemukan." });
+    }
+    if (!text || text.length > 4096) {
+      return res.status(400).json({ error: "Isi pesan harus 1 sampai 4096 karakter." });
+    }
+    try {
+      await sendWhatsApp(order, text);
+      addLog({
+        action: "Balasan WhatsApp Dikirim",
+        targetId: order.id,
+        detail: `Ke ${order.customer}: "${text}"`,
+        type: "ai",
+      });
+      return res.json({ ok: true });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : "Gagal mengirim WhatsApp.";
+      addProblem("Balasan WhatsApp Gagal", `${order.customer} belum menerima balasan. ${error}`, order.id);
+      return res.status(502).json({ error });
+    }
+  });
+
   app.post("/api/extract-order", async (req, res) => {
     const { rawChat, inventory, sops } = req.body as {
       rawChat?: string;
-      inventory?: InventoryInput[];
-      sops?: SopInput[];
+      inventory?: InventoryItem[];
+      sops?: SopRule[];
     };
 
     if (!rawChat || typeof rawChat !== "string" || !rawChat.trim()) {
@@ -67,208 +84,17 @@ async function createServer() {
       });
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(503).json({
-        error:
-          "GEMINI_API_KEY belum terkonfigurasi di environment server. Tambahkan secret GEMINI_API_KEY di panel Settings > Secrets.",
-      });
-    }
-
-    const catalogList = Array.isArray(inventory) ? inventory : [];
-    const sopList = Array.isArray(sops) ? sops : [];
-
-    const catalogSummary = catalogList
-      .map(
-        (item) =>
-          `- SKU: ${item.sku} | Nama: ${item.name} | Satuan: ${item.unit}`
-      )
-      .join("\n");
-
-    const sopSummary = sopList
-      .map((s) => `- [${s.code}] ${s.title}: ${s.rule}`)
-      .join("\n");
-
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            "User-Agent": "aistudio-build",
-          },
-        },
-      });
-
-      const systemInstruction = `Anda adalah modul ekstraksi AI untuk RuteKirim (sistem manajemen gudang & logistik).
-Tugas Anda HANYA mengekstrak informasi terstruktur dari pesan chat pelanggan dan mencocokkan nama barang dengan katalog SKU yang tersedia serta memilih kode SOP yang relevan.
-ATURAN ANTI-HALUSINASI:
-1. Jangan pernah menebak atau mengarang angka stok. Anda tidak tahu jumlah stok di gudang; stok akan dicek secara deterministik oleh database setelah ekstraksi Anda.
-2. Jika tujuan pengiriman, tenggat waktu, atau jumlah barang tidak disebutkan secara jelas di chat, cantumkan field yang kurang di "missingFields" dan buat pertanyaan klarifikasi singkat di "clarificationQuestion".
-3. Cocokkan barang ke "matchedSku" dari katalog jika cocok, atau isi "" jika tidak ditemukan di katalog.
-4. Gunakan Bahasa Indonesia yang ringkas dan profesional.`;
-
-      const prompt = `KATALOG BARANG GUDANG:
-${catalogSummary || "(Kosong)"}
-
-SOP OPERASIONAL GUDANG:
-${sopSummary || "(Standar pengiriman reguler)"}
-
-PESAN CHAT PELANGGAN:
-"""
-${rawChat.trim()}
-"""
-
-Ekstrak menjadi JSON terstruktur.`;
-
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              customerName: {
-                type: Type.STRING,
-                description: "Nama pelanggan, toko, dapur, atau katering.",
-              },
-              customerType: {
-                type: Type.STRING,
-                description:
-                  "Kategori pelanggan: 'Penyedia Dapur', 'Distributor Pangan', atau 'Ritel'.",
-              },
-              destination: {
-                type: Type.STRING,
-                description: "Alamat atau area tujuan pengiriman.",
-              },
-              deadline: {
-                type: Type.STRING,
-                description:
-                  "Tenggat waktu pengiriman yang diminta (misal: 'Hari ini, 16:00 WIB' atau 'Besok pagi').",
-              },
-              priority: {
-                type: Type.STRING,
-                description: "Prioritas usulan: 'Tinggi', 'Sedang', atau 'Normal'.",
-              },
-              proposedSlot: {
-                type: Type.STRING,
-                description:
-                  "Usulan kloter jadwal pengiriman berdasarkan SOP (misal: 'Kloter 1 · 13:30 WIB').",
-              },
-              proposedCourier: {
-                type: Type.STRING,
-                description:
-                  "Usulan armada/kurir (misal: 'Armada Box 01 - Budi' atau 'Van Kurir 02 - Rian').",
-              },
-              missingFields: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description:
-                  "Daftar field wajib yang belum jelas di chat (misal: ['tujuan', 'tenggat']).",
-              },
-              clarificationQuestion: {
-                type: Type.STRING,
-                description:
-                  "Pertanyaan singkat untuk dikirim ke pelanggan jika ada data kurang/konflik, atau string kosong jika lengkap.",
-              },
-              items: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    requestedName: { type: Type.STRING },
-                    matchedSku: { type: Type.STRING },
-                    quantity: { type: Type.INTEGER },
-                    unit: { type: Type.STRING },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-
-      const rawJson = (response.text ?? "{}").trim();
-      const parsed = JSON.parse(rawJson) as ExtractedRawOrder;
-
-      // Deterministic Database Validation (Anti-Halusinasi Layer)
-      const validatedItems = (parsed.items || []).map((extItem) => {
-        const dbMatch =
-          catalogList.find(
-            (c) =>
-              c.sku.toLowerCase() === (extItem.matchedSku || "").toLowerCase()
-          ) ||
-          catalogList.find((c) =>
-            c.name
-              .toLowerCase()
-              .includes((extItem.requestedName || "").toLowerCase())
-          );
-
-        const availableStock = dbMatch
-          ? Math.max(0, dbMatch.stock - dbMatch.reserved)
-          : 0;
-        const qty = Math.max(1, Number(extItem.quantity) || 1);
-        const stockSufficient = dbMatch ? availableStock >= qty : false;
-
-        return {
-          requestedName: extItem.requestedName,
-          matchedItemId: dbMatch?.id || null,
-          matchedName: dbMatch?.name || extItem.requestedName,
-          matchedSku: dbMatch?.sku || "TIDAK_DITEMUKAN",
-          quantity: qty,
-          unit: dbMatch?.unit || extItem.unit || "unit",
-          dbStockTotal: dbMatch?.stock ?? 0,
-          dbStockReserved: dbMatch?.reserved ?? 0,
-          dbStockAvailable: availableStock,
-          stockSufficient,
-          conflictReason: !dbMatch
-            ? "Item belum terdaftar di katalog gudang"
-            : !stockSufficient
-            ? `Stok tersedia (${availableStock}) kurang dari permintaan (${qty})`
-            : null,
-        };
-      });
-
-      const hasStockConflict = validatedItems.some((i) => !i.stockSufficient);
-      const hasMissingFields =
-        Array.isArray(parsed.missingFields) && parsed.missingFields.length > 0;
-
-      const matchedSop =
-        sopList.find((s) =>
-          parsed.customerType === "Penyedia Dapur"
-            ? s.code === "SOP-01"
-            : hasStockConflict
-            ? s.code === "SOP-02"
-            : s.code === "SOP-03"
-        ) || sopList[0] || null;
-
-      return res.json({
-        extraction: {
-          customerName: parsed.customerName || "Pelanggan Baru",
-          customerType: parsed.customerType || "Distributor Pangan",
-          destination: parsed.destination || "Belum disebutkan",
-          deadline: parsed.deadline || "Hari ini, 17:00 WIB",
-          priority: parsed.priority || "Sedang",
-          proposedSlot: parsed.proposedSlot || "Kloter 2 · 15:00 WIB",
-          proposedCourier: parsed.proposedCourier || "Armada Box 01 - Budi",
-          missingFields: parsed.missingFields || [],
-          clarificationQuestion: parsed.clarificationQuestion || "",
-          items: validatedItems,
-          hasStockConflict,
-          hasMissingFields,
-          matchedSop,
-          validationSummary: hasStockConflict
-            ? "Konflik stok terdeteksi dari database aktual. Perlu review admin."
-            : hasMissingFields
-            ? "Beberapa field wajib belum lengkap. Disarankan minta klarifikasi."
-            : "Seluruh item tervalidasi aman terhadap stok aktual. Menunggu persetujuan admin.",
-        },
-      });
+      const extraction = await extractOrder(
+        rawChat,
+        Array.isArray(inventory) ? inventory : [],
+        Array.isArray(sops) ? sops : []
+      );
+      return res.json({ extraction });
     } catch (err: unknown) {
-      console.error("Gemini extraction error:", err);
       const message =
         err instanceof Error ? err.message : "Gagal memproses ekstraksi AI.";
+      addProblem("Ekstraksi AI Gagal", message, "AI Assistant");
       return res.status(500).json({
         error: `Ekstraksi AI gagal: ${message}`,
       });
@@ -290,9 +116,10 @@ Ekstrak menjadi JSON terstruktur.`;
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  app.listen(PORT, HOST, () => {
     console.log(`RuteKirim server running at http://localhost:${PORT}`);
   });
+  startWhatsApp().catch((err) => addProblem("WhatsApp Gagal Dijalankan", String(err)));
 }
 
 createServer();

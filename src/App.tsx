@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { CheckCircle2 } from "lucide-react";
 import {
   ActivityLogEntry,
+  AppData,
   CustomerType,
   DeliveryItem,
   ExtractionResult,
@@ -9,16 +10,10 @@ import {
   NavTab,
   Order,
   PriorityLevel,
-  SopRule,
 } from "./types";
-import {
-  COURIER_FLEET,
-  INITIAL_DELIVERIES,
-  INITIAL_INVENTORY,
-  INITIAL_LOGS,
-  INITIAL_ORDERS,
-  INITIAL_SOPS,
-} from "./data/initialData";
+import { COURIER_FLEET, INITIAL_ORDERS } from "./data/initialData";
+import { buildOrders, formatNowShort } from "./lib/orders";
+import { useServerData } from "./useServerData";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { OverviewView } from "./components/OverviewView";
@@ -30,28 +25,53 @@ import { ActivityHistoryView } from "./components/ActivityHistoryView";
 import { SettingsView } from "./components/SettingsView";
 import { NewOrderModal, OrderApprovalModal } from "./components/Modals";
 
-function formatNowShort(): string {
-  const now = new Date();
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  return `27 Nov, ${hh}:${mm}`;
+export default function App() {
+  const { data, error, setters } = useServerData();
+  if (!data) {
+    return (
+      <p role="status" className="p-8 text-sm text-[#95A39C]">
+        {error ?? "Memuat data gudang..."}
+      </p>
+    );
+  }
+  return <Dashboard data={data} setters={setters} serverError={error} />;
 }
 
-export default function App() {
+interface DashboardProps {
+  data: AppData;
+  setters: ReturnType<typeof useServerData>["setters"];
+  serverError: string | null;
+}
+
+function Dashboard({ data, setters, serverError }: DashboardProps) {
+  const { orders, inventory, deliveries, logs, sops } = data;
+  const {
+    orders: setOrders,
+    inventory: setInventory,
+    deliveries: setDeliveries,
+    logs: setLogs,
+    sops: setSops,
+  } = setters;
+
   const [activeTab, setActiveTab] = useState<NavTab>("ringkasan");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-
-  const [orders, setOrders] = useState<Order[]>(INITIAL_ORDERS);
-  const [inventory, setInventory] =
-    useState<InventoryItem[]>(INITIAL_INVENTORY);
-  const [deliveries, setDeliveries] =
-    useState<DeliveryItem[]>(INITIAL_DELIVERIES);
-  const [logs, setLogs] = useState<ActivityLogEntry[]>(INITIAL_LOGS);
-  const [sops, setSops] = useState<SopRule[]>(INITIAL_SOPS);
 
   const [inspectedOrder, setInspectedOrder] = useState<Order | null>(null);
   const [newOrderOpen, setNewOrderOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Problems logged by the server since the admin last opened Riwayat Aktivitas.
+  const [seenLogId, setSeenLogId] = useState(() => localStorage.getItem("seenLogId"));
+  const newestLogId = logs[0]?.id;
+  useEffect(() => {
+    if (activeTab !== "riwayat" || !newestLogId) return;
+    localStorage.setItem("seenLogId", newestLogId);
+    setSeenLogId(newestLogId);
+  }, [activeTab, newestLogId]);
+  const seenAt = logs.findIndex((l) => l.id === seenLogId);
+  const problemCount = (seenAt < 0 ? logs : logs.slice(0, seenAt)).filter(
+    (l) => l.type === "warning" && l.actor === "AI Agent"
+  ).length;
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -69,6 +89,25 @@ export default function App() {
       },
       ...prev,
     ]);
+  };
+
+  const replyOnWhatsApp = async (order: Order, text: string) => {
+    if (!order.waUser) return;
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const body = await res.json();
+      showToast(
+        res.ok
+          ? `Balasan WhatsApp untuk ${order.id} dikirim.`
+          : `Balasan WhatsApp ${order.id} gagal: ${body.error}`
+      );
+    } catch {
+      showToast(`Balasan WhatsApp ${order.id} gagal: server tidak merespons.`);
+    }
   };
 
   const pendingOrders = useMemo(
@@ -91,12 +130,17 @@ export default function App() {
     orderId: string,
     updates: {
       quantity: number;
+      destination: string;
       proposedSlot: string;
       proposedCourier: string;
     }
   ) => {
     const target = orders.find((o) => o.id === orderId);
     if (!target) return;
+    if (inspectedOrder && target.rawChat !== inspectedOrder.rawChat) {
+      showToast(`Ada balasan baru dari ${target.customer}. Buka lagi ${orderId} sebelum menyetujui.`);
+      return;
+    }
 
     setOrders((prev) =>
       prev.map((o) =>
@@ -104,6 +148,7 @@ export default function App() {
           ? {
               ...o,
               quantity: updates.quantity,
+              destination: updates.destination,
               proposedSlot: updates.proposedSlot,
               proposedCourier: updates.proposedCourier,
               status: "Siap dikirim",
@@ -134,7 +179,7 @@ export default function App() {
           id: `DLV-${400 + prev.length + 1}`,
           orderId,
           customer: target.customer,
-          destination: target.destination,
+          destination: updates.destination,
           summaryItem: target.itemName,
           quantity: updates.quantity,
           unit: target.unit,
@@ -158,26 +203,52 @@ export default function App() {
     });
 
     showToast(`Pesanan ${orderId} disetujui & masuk jadwal pengiriman.`);
+    void replyOnWhatsApp(
+      target,
+      `Halo ${target.customer}, pesanan ${orderId} sudah dikonfirmasi.\n\n${updates.quantity} ${target.unit} ${target.itemName}\nJadwal kirim: ${updates.proposedSlot}\nTujuan: ${updates.destination}\n\nTerima kasih.`
+    );
   };
 
   const handleRequestClarification = (orderId: string, note: string) => {
+    const target = orders.find((o) => o.id === orderId);
+    if (!target) return;
+
+    // Orders from one WhatsApp conversation share the chat, so all of them get the question.
+    const rawChat = target.waUser
+      ? `${target.rawChat}\nAdmin: ${note}`
+      : target.rawChat;
+    const openIds = new Set(pendingOrders.map((o) => o.id));
     setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? { ...o, status: "Stok perlu dicek", clarificationNote: note }
-          : o
-      )
+      prev.map((o) => {
+        if (o.id === orderId) {
+          return {
+            ...o,
+            status: "Stok perlu dicek",
+            clarificationNote: note,
+            clarificationSent: Boolean(o.waUser),
+            rawChat,
+          };
+        }
+        const sameChat = o.waThread && o.waThread === target.waThread;
+        return sameChat && openIds.has(o.id) ? { ...o, rawChat } : o;
+      })
     );
 
     addLog({
       actor: "Admin Gudang",
       action: "Permintaan Klarifikasi",
       targetId: orderId,
-      detail: `Mengirim klarifikasi ke pelanggan: "${note}"`,
+      detail: target.waUser
+        ? `Meminta klarifikasi lewat WhatsApp: "${note}"`
+        : `Catatan klarifikasi: "${note}". Hubungi pelanggan secara manual.`,
       type: "warning",
     });
 
-    showToast(`Permintaan klarifikasi untuk ${orderId} dicatat.`);
+    if (target.waUser) {
+      void replyOnWhatsApp(target, note);
+    } else {
+      showToast(`Klarifikasi ${orderId} dicatat. Hubungi pelanggan secara manual.`);
+    }
   };
 
   const handleRejectOrder = (orderId: string) => {
@@ -195,22 +266,27 @@ export default function App() {
     });
 
     showToast(`Pesanan ${orderId} ditolak.`);
+    if (target) {
+      void replyOnWhatsApp(
+        target,
+        `Halo ${target.customer}, mohon maaf pesanan ${orderId} (${target.quantity} ${target.unit} ${target.itemName}) belum bisa kami proses.`
+      );
+    }
   };
 
   // Restock item -> update inventory and automatically re-evaluate conflicted orders
   const handleRestockItem = (itemId: string, addQty: number) => {
-    let updatedName = "";
-    let newAvailable = 0;
+    const restocked = inventory.find((item) => item.id === itemId);
+    if (!restocked) return;
+    const updatedName = restocked.name;
+    const newAvailable = Math.max(0, restocked.stock + addQty - restocked.reserved);
 
     setInventory((prev) =>
       prev.map((item) => {
         if (item.id !== itemId) return item;
-        updatedName = item.name;
-        const nextStock = item.stock + addQty;
-        newAvailable = Math.max(0, nextStock - item.reserved);
         return {
           ...item,
-          stock: nextStock,
+          stock: item.stock + addQty,
           lastUpdated: formatNowShort(),
         };
       })
@@ -237,7 +313,7 @@ export default function App() {
     addLog({
       actor: "Admin Gudang",
       action: "Penambahan Stok Gudang",
-      targetId: updatedName || itemId,
+      targetId: updatedName,
       detail: `Menambahkan +${addQty} unit ke basis data stok gudang.`,
       type: "stock",
     });
@@ -330,57 +406,11 @@ export default function App() {
   ) => {
     const firstItem = extraction.items[0];
     const nextNumber = 1029 + Math.max(0, orders.length - INITIAL_ORDERS.length);
-    const createdOrders: Order[] = (
-      extraction.items.length > 0
-        ? extraction.items
-        : [
-            {
-              requestedName: "Item Belum Teridentifikasi",
-              matchedItemId: null,
-              matchedName: "Item Belum Teridentifikasi",
-              matchedSku: "PERLU-CEK",
-              quantity: 1,
-              unit: "unit",
-              dbStockTotal: 0,
-              dbStockReserved: 0,
-              dbStockAvailable: 0,
-              stockSufficient: false,
-              conflictReason: "Item tidak ditemukan di katalog",
-            },
-          ]
-    ).map((extItem, idx) => {
-      const id = `#RK-${nextNumber + idx}`;
-      const needsCheck =
-        !extItem.stockSufficient || extraction.hasMissingFields;
-      return {
-        id,
-        customer: extraction.customerName,
-        customerType: extraction.customerType,
-        destination: extraction.destination,
-        itemId: extItem.matchedItemId || "",
-        itemName: extItem.matchedName,
-        sku: extItem.matchedSku,
-        quantity: extItem.quantity,
-        unit: extItem.unit,
-        status: needsCheck ? "Stok perlu dicek" : "Menunggu approval",
-        priority: extraction.priority,
-        deadline: extraction.deadline,
-        proposedSlot: needsCheck
-          ? "Menunggu konfirmasi"
-          : extraction.proposedSlot,
-        proposedCourier: extraction.proposedCourier || COURIER_FLEET[0],
-        rawChat,
-        aiConfidenceNote: extItem.conflictReason
-          ? extItem.conflictReason
-          : extraction.validationSummary,
-        sopReference: extraction.matchedSop
-          ? `${extraction.matchedSop.code} · ${extraction.matchedSop.title}`
-          : "SOP-03 · Pengiriman Reguler",
-        source: "AI Chat",
-        createdAt: formatNowShort(),
-        clarificationNote: extraction.clarificationQuestion || undefined,
-      };
-    });
+    const createdOrders = buildOrders(
+      rawChat,
+      extraction,
+      (idx) => `#RK-${nextNumber + idx}`
+    );
 
     setOrders((prev) => [...createdOrders, ...prev]);
 
@@ -478,6 +508,7 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         pendingCount={pendingOrders.length}
+        problemCount={problemCount}
         lowStockCount={lowStockCount}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -492,6 +523,12 @@ export default function App() {
           inventory={inventory}
           onInspectOrder={(order) => setInspectedOrder(order)}
         />
+
+        {serverError && (
+          <p role="alert" className="border-b border-rose-500/35 bg-rose-500/10 px-6 py-2 text-xs text-rose-200">
+            {serverError}
+          </p>
+        )}
 
         <main className="mx-auto w-full max-w-[1360px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
           {activeTab === "ringkasan" && (

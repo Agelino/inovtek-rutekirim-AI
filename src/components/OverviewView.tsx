@@ -91,7 +91,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const deliveriesTodayCount = 38 + deliveriesCount;
 
   const aiExtractedOrdersCount = orders.filter(
-    (o) => o.source === "AI Chat"
+    (o) => o.source !== "Manual"
   ).length;
   const adminWaitingCount =
     pendingApprovals.length + stockConflictOrders.length;
